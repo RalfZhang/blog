@@ -23,7 +23,13 @@ keywords:
 slug: ink-city-app
 ---
 
-Just after midnight on October 6, InkCity left these three lines in the log on my computer (the times are UTC, which works out to just past midnight local time):
+At the end of May this year I started building a small desktop app called InkCity. Every day at midnight it picks one of more than a thousand cities, draws that city's OpenStreetMap road network as an "ink on paper" style map, and sets it as your desktop wallpaper. It runs on macOS, Windows and Linux.
+
+GitHub: https://github.com/RalfZhang/ink-city
+
+![InkCity's settings window](settings.png)
+
+For example, just after midnight on October 6, InkCity left these three lines in the log on my computer (the log uses UTC; in local time that's just past midnight):
 
 ```text
 [07:00:09] [pipeline] scheduled city for 2026-10-06: Santa Cruz de la Sierra (BO)
@@ -31,97 +37,69 @@ Just after midnight on October 6, InkCity left these three lines in the log on m
 [07:00:11] [pipeline] wallpaper set: Santa Cruz de la Sierra (BO)
 ```
 
-Within two seconds it had fetched the day's city, Santa Cruz de la Sierra in Bolivia, drawn its 30,000-plus roads, water and airport runways into a screen-sized image, and set it as the wallpaper:
+That is, within two seconds it got the day's city (Santa Cruz de la Sierra in Bolivia), drew its 30,000-plus roads, water and airport runways into a screen-sized image, and set it as the wallpaper:
 
 ![Wallpaper for October 6, 2026: Santa Cruz de la Sierra, Bolivia](santa-cruz.webp)
 
-*The wallpaper for October 6. Santa Cruz's old town sits at the center of concentric ring roads; on the left is the Piraí River. Map data © OpenStreetMap contributors.*
+*The wallpaper for October 6. Santa Cruz's old town sits inside ring road after ring road; on the left is the Piraí River. Map data © OpenStreetMap contributors.*
 
-InkCity is a desktop app I started at the end of May. Every day at midnight it picks one of more than a thousand cities, draws its OpenStreetMap road network as an "ink on paper" map, and sets it as the wallpaper. It runs on macOS, Windows and Linux, and the code is on [GitHub](https://github.com/RalfZhang/ink-city).
+The feature fits in one sentence, but from the first commit on May 28 to v0.12.2 on September 7, I shipped 30 versions in total, and it was a good deal harder than I expected. This post is a short record of how it was built, and the pitfalls I ran into along the way.
 
-![InkCity's settings window](settings.png)
+## Tech Stack
 
-From the first commit on May 28 to v0.12.2 on September 7, I shipped 30 versions. The feature fits in one sentence, but drawing a random city well, automatically, every day, on three platforms and on every kind of network turned out to be much harder than I expected. Below I follow the order in which a wallpaper comes to life (picking the city, fetching the data, drawing, landing on the desktop, shipping releases) and record the trickiest problems along the way. At the end I share what it was like building this with Claude Code as a pair programmer.
+Before writing any code, I wrote a `task.md`, and the stack was settled right there:
 
-**TL;DR:**
+- Tauri 2 (Rust + React/TypeScript)
+- Maps drawn on a Canvas in a hidden WebView and exported as PNG
+- Data from OpenStreetMap's Overpass API
+- Visual style based on [city-roads](https://github.com/anvaka/city-roads)
 
-- Small project, needed to ship fast, needed three platforms: Tauri is smaller than Electron, easier to pick up than Qt, and lets me reuse my front-end experience.
-- The renderer is platform-independent TypeScript, shared by the desktop app, local scripts and a future website.
-- Don't build a once-a-day desktop job on one long sleep: the monotonic clock barely moves while the machine sleeps. Reconcile once a minute instead.
-- Only ever add to a data format: new layers go into new fields with a version bump, so any mix of old and new clients and old and new data works.
-- Don't invent map-rendering rules; check what openstreetmap-carto does first.
-- Create the release as a draft and publish it only after every asset is uploaded, so update checks never 404; with signed update bundles, you can safely download through untrusted mirrors.
-- On Linux, neither the system tray nor a "primary monitor" can be taken for granted.
+Why Tauri? It's a very small project and I wanted to ship it soon, so when picking a framework I mainly looked at these points:
 
-## Day One
+1. One codebase for three platforms. Building each platform separately takes too much time, and there's a lot to learn (Swift, C# and GTK: three sets of APIs).
+2. A small installer, with just enough features.
+3. Being able to use the React + TypeScript I already know.
+4. Ideally, learning something new along the way.
 
-It started with a `task.md`, and the stack was settled before I wrote any code: Tauri 2 (Rust + React/TypeScript); maps drawn on a Canvas inside a hidden WebView and exported as PNG; data from OpenStreetMap's Overpass API; the visual style inspired by [city-roads](https://github.com/anvaka/city-roads).
+By these points, native development fails point 1. Qt means writing C++ / QML, which fails point 3, and the learning curve is fairly steep. Electron ships its own Chromium and Node.js, so the installer is too big. Tauri uses the WebView that comes with the system, has official plugins for the tray, launch at login and auto-update, and only needs a little Rust on the backend, which happens to cover point 4 as well.
 
-### Why Tauri
+After using it for a while, I think it was the right pick. The macOS and Windows builds come from the same code, and when I added Linux support in September, the new platform code was mainly two files: setting the wallpaper (389 lines) and detecting the tray (117 lines). The settings UI and the map renderer are both written in TypeScript, so my front-end experience carried straight over.
 
-This is a tiny project and I wanted to ship it quickly. I cared about four things when picking a framework: one codebase for three platforms, because building each platform separately costs too much time and has a steep learning curve; a small installer with just enough features; being able to use the React + TypeScript I already know; and, ideally, learning something new along the way.
+The installers are 33 MB on Windows and 68 MB on macOS (universal). To be honest, that's not small, but most of it is the Bun sidecar I'll talk about later: it takes 132 MB of the macOS app bundle, while the Tauri app itself is only 43 MB (both architectures together).
 
-| | Native per platform | Electron | Qt | Tauri |
-|---|---|---|---|---|
-| One codebase for three platforms | ✗, three codebases | ✓ | ✓ | ✓ |
-| Installer size | Smallest | Large: bundles Chromium and Node.js | Medium: ships the Qt runtime | Small: uses the system WebView |
-| Tray, launch at login, auto-update | Written once per platform | Off-the-shelf solutions | Partly; you assemble the rest | Official plugins |
-| UI in React + TypeScript | ✗ | ✓ | ✗, C++ / QML | ✓ |
-| New things to learn | Swift, C# and GTK: three sets of APIs | Almost nothing | C++ / QML, steep curve | A bit of Rust, backend only |
-| From zero to shipped | Slow | Fast | Slow | Fast |
+There are some problems, of course. The three platforms use different WebView engines (WKWebView, WebView2, WebKitGTK), so each one has to be tested separately. Tauri's bundler has bugs too, and "Five Versions in One Day" below is one example.
 
-In hindsight, it was the right call:
+## The First Version
 
-- One codebase produced both the macOS and Windows builds. When I added Linux in September, the new platform code was mostly two files: setting the wallpaper (389 lines) and detecting the tray (117 lines).
-- Both the settings UI and the map renderer are TypeScript, so my front-end experience carried straight over.
-- The installers are 33 MB on Windows and 68 MB on macOS (universal). Not tiny, but most of that is the Bun sidecar I'll get to later: it takes up 132 MB of the macOS app bundle, while the Tauri app itself is just 43 MB for both architectures combined.
+The first version only did the simplest possible flow: pick today's city → fetch the OSM data → render a PNG → set it as the wallpaper.
 
-There are costs too. The three platforms use different WebView engines (WKWebView, WebView2, WebKitGTK), and each needs its own testing. Tauri's bundler has bugs of its own, too; see "Five versions in one day" below.
-
-### An MVP in one day
-
-The MVP was a single loop: pick today's city → fetch the OSM data → render a PNG → set the wallpaper. The cities were GeoNames' 1,000 most populous, and the date determined the index:
+The cities were GeoNames' 1,000 most populous, and the date determined the index:
 
 ```text
 index = (days_since_2023-03-03 × 379) % N
 ```
 
-379 is prime and coprime to N, so the mapping is a permutation: it looks random, yet never repeats within a cycle.
+Here 379 is prime and coprime to N, so the mapping is a permutation: it looks random, but no city repeats within N days.
 
-The first commit landed in the early hours of May 28, and v0.2.0 shipped that same evening.
+The first commit went in during the early hours of May 28, and v0.2.0 shipped that same evening.
 
-## The Architecture Today
+Over the following three months the flow itself didn't change, but every step was reimplemented. Below I'll go through them one by one.
 
-Three months later the loop is the same, but every step has been reimplemented:
+## Picking Cities
 
-![Data flow: Overpass API → GitHub Actions precaching every 6 hours → data branch + CDN → desktop app (local cache → CDN → live fetch); a future website reads the same CDN data](arch-dataflow-en.svg)
+A week into the population list, I noticed a problem: it was full of cities with big populations that most people have never heard of. The fun of this wallpaper is wondering "where is this today?", and if most days bring a city you've never heard of, it's not much fun.
 
-Rendering and data processing live in `src/core/`, platform-independent TypeScript shared by the desktop app, CI and a future website:
+Looking closer, the list had two more problems:
 
-![One src/core in three places: CI runs it directly with tsx, the desktop app uses it through the Bun sidecar and the hidden WebView, and a future website will too; osm/ fetches the data, render draws it](arch-core-en.svg)
+1. Clustering. China and India together made up more than a third of it.
+2. Duplicates. Districts and satellite cities had their own entries, such as Pudong and Minhang in Shanghai, or Brooklyn and Queens in New York. The wallpaper is only 20 km wide, so these come out as almost the same picture.
 
-Compared with the first version:
+So I put together two new city lists:
 
-| | May (v0.2) | September (v0.12) |
-|---|---|---|
-| Which city today | Computed by the client from a formula | Drawn at random by CI (with cooldowns) and stored as a schedule |
-| Map data | Precached on jsDelivr; on failure, Rust queries Overpass directly | A multi-CDN ladder; on failure, a sidecar built from the same code as CI fetches it live |
-| Layers | Roads | Roads, water, airports, railways, aerial lifts |
-| Platforms | macOS, Windows | Plus Linux |
-| Releases | Tagged by hand | Automated by release-please, published as drafts first |
-
-## Picking the City
-
-### From "most populous" to "most famous"
-
-A week in, the population list showed its problem: it was full of cities with huge populations that most people had never heard of. The fun of the wallpaper is wondering "where is this today?" If most days bring a city people don't know or care about, the product stops being fun.
-
-So I put together two new pools:
-
-- `cities-famous.json` (992 cities): ranked by "fame", the number of Wikidata sitelinks (how many language editions of Wikipedia have an article on the city) times the log of its population;
+- `cities-famous.json` (992 cities): sorted by "fame". Fame is the number of Wikidata sitelinks (that is, how many language editions of Wikipedia have an article on the city) times the log of the population.
 - `cities-countries.json` (284 cities): the capital and the largest city of every inhabited country and territory (ISO 3166-1). For tiny countries like Nauru, where the two points sit next to each other, only one is kept.
 
-Merged and deduplicated by id, the two pools give about 1,055 cities, which is where the daily city comes from today. Here's how the choices compare:
+The fame list alone leans toward Europe and North America, with the US by itself at 11.8%, so I added the second list, which brought coverage from 197 countries and territories up to 243. Merged and deduplicated by id, the two lists come to about 1,055 cities, and that's the current pool. Here's the comparison:
 
 | | Population top 1000 | Fame top 992 | Capitals + largest cities | Current pool |
 |---|---|---|---|---|
@@ -131,49 +109,44 @@ Merged and deduplicated by id, the two pools give about 1,055 cities, which is w
 | China + India share | 35.7% | 8.7% | 1.4% | 8.2% |
 | Within 20 km of a larger city | 148 | 48 | 9 | 55 |
 
-The population list had two problems. It clusters: China and India make up more than a third of it. And it repeats itself: districts and satellite cities get their own entries, such as Pudong and Minhang in Shanghai, or Brooklyn and Queens in New York. With a wallpaper only 20 km wide, they come out as nearly the same picture. The fame list solves the "never heard of it" problem but leans toward Europe and North America, with the US alone at 11.8%. Adding every country's capital and largest city raises coverage from 197 countries and territories to 243.
+In the settings window, there's a line of local text under the city name. The rule is to use the local language first, and fall back to English when there isn't one. The rules for it got more and more detailed over time: Lhasa is written in Tibetan as ལྷ་ས་, Hohhot in vertical Mongolian script as ᠬᠥᠬᠡᠬᠣᠲᠠ, Montréal in Québec keeps its French spelling, and each Indian state uses its own official language.
 
-In the settings window, a second line under the city name shows its local name, and the rules for it kept growing: Lhasa is written in Tibetan as ལྷ་ས་, Hohhot in vertical Mongolian script as ᠬᠥᠬᠡᠬᠣᠲᠠ, Québec's Montréal stays in French, and each Indian state uses its own official language. In short, it's whatever language the locals use, with English as the fallback.
+### Coordinates
 
-### Coordinates: where is a city's "center"?
+A city's coordinate decides the download area, the crop center and the projection origin all at once. The long edge of the picture is only 20 km, so if the coordinate is a few kilometers off, the city ends up in a corner.
 
-A city's coordinate sets the download area, the crop center and the projection origin all at once. The long edge of the picture is only 20 km, so a few kilometers off and the city slides into a corner.
+GeoNames and Wikidata often give the geometric center of an administrative area. When I compared the two, Dubai was 21 km off. Tokyo was even worse: the center of Tokyo Metropolis lands about 980 km away in the Pacific (because the metropolis also governs the Ogasawara Islands, far to the south).
 
-GeoNames and Wikidata coordinates are often the geometric center of an administrative area. Comparing the two sources, Dubai was 21 km off; the center of Tokyo Metropolis even lands about 980 km out in the Pacific, because the metropolis governs the Ogasawara Islands far to the south.
+Later I switched to OSM's `place` nodes, the point mappers put at the city center, which openstreetmap.org also uses to label the city. But that point isn't always a good fit either, and you still have to draw it to see. For example, Hangzhou's node is in Qianjiang New City, which leaves only one edge of West Lake in the picture, so Hangzhou kept its old coordinate centered on West Lake.
 
-I switched to OSM's `place` nodes: the point mappers put at the city center, which openstreetmap.org also uses to label the city. Even so, the center ultimately has to be judged by looking at the render. Hangzhou's node sits in Qianjiang New City, which leaves only a sliver of West Lake in the frame, so I kept the old coordinate centered on the lake.
+### The Schedule
 
-### From a formula to a schedule
+The advantage of the `(days × 379) % N` formula is that it's stateless: any machine can work out which city a given day gets. But you can't pin a city to a day, and once the pool changes, every day changes with it. A pseudo-random generator seeded with the date has the same problems, and it can't even guarantee "no repeat of the same city within 30 days".
 
-`(days × 379) % N` has the advantage of being stateless: any machine can work out which city a given day gets. The downside is that you can't pin a city to a day, and changing the pool changes every day.
+So now the schedule is stored instead. Each GitHub Actions run draws a city only for "today + 6", and writes it to the schedule, `city-list.json`, on the `data` branch. A day that already has a city is never redrawn. The draw has two limits: the same city can't repeat within 30 days, and the same country can't repeat within 5 days. To pin a city to a day, just edit the JSON.
 
-Now the schedule is stored instead. Each GitHub Actions run draws a city for "today + 6" only and writes it to the schedule, `city-list.json`, on the `data` branch; a day that already has a city is never re-rolled. The draw has two cooldowns: no repeat of a city within 30 days, or of a country within 5. To pin a city to a day, I just edit the JSON. The client no longer computes anything; it only reads the schedule, and on a day it can't get the schedule, it leaves the wallpaper as it is.
+The client no longer computes the city either. It only reads the schedule, and on a day it can't get the schedule, it doesn't change the wallpaper.
 
-I also considered a pseudo-random generator seeded with the date, but it has the same problems as the formula. The three approaches side by side:
+## Map Data
 
-| | Formula `(days × 379) % N` | PRNG seeded by date | Stored schedule (today) |
-|---|---|---|---|
-| State | None; any machine can compute it | None; any machine can compute it | A JSON file to maintain |
-| Pin a city to a specific day | ✗ | ✗, only by fiddling with the seed | ✓, edit the JSON |
-| After changing the pool, past days | All change | All change | Stay the same |
-| No city repeat within 30 days, no country within 5 | City ✓, country ✗ | ✗ | ✓ |
-| Client can compute it when the schedule is unreachable | ✓ | ✓ | ✗, the wallpaper stays unchanged that day |
+OSM data is queried through the Overpass API. A single union query returns the roads, water, airports, railways and aerial lifts within a 20 km square.
 
-The schedule's main cost is the last row. But even with a formula as a fallback, what you'd draw is a city that doesn't match the schedule, so it's better not to change at all.
+But Overpass is a free public service. It's fairly slow, it rate-limits (429 / 504), it rejects requests without a User-Agent with a 406, and it's often unreachable from mainland China. Having every user's computer query it at midnight would be unreliable, and it would also put a burden on a public service.
 
-## Fetching the Data: From Overpass to a CDN
+So I set up precaching on the first day: every 6 hours, GitHub Actions fetches the data for the next few days, trims it down, and pushes it to the repo's `data` branch, which jsDelivr then serves as a CDN. Only the latest data is needed, so each run rebuilds the `data` branch as a single orphan commit and force-pushes it.
 
-OSM data comes from the Overpass API: a single union query returns the roads, water, airports, railways and aerial lifts within a 20 km square. But Overpass is a free public service. It's slow, it rate-limits (429 / 504), it rejects requests without a User-Agent with a 406, and it's often unreachable from mainland China. Having every user's computer query it at midnight would be both unreliable and a burden on a public service.
+Here's the full data flow today:
 
-### GitHub as a CDN
+![Data flow: Overpass API → GitHub Actions precaching every 6 hours → data branch + CDN → desktop app (local cache → CDN → live fetch); a future website reads the same CDN data](arch-dataflow-en.svg)
 
-So precaching was there from day one: every 6 hours, GitHub Actions fetches the next few days' data, slims it down, and pushes it to the repo's `data` branch, which jsDelivr serves as a CDN. Only the latest data matters, so each run rebuilds `data` as a single orphan commit and force-pushes it.
+Two details here:
 
-jsDelivr caps single files at 20 MB, and one day of Toronto is 28.8 MB, so every file also ships as a `.gz`. That's not to save bandwidth, but so the CDN will serve the file at all. There's more than one CDN, too: after jsDelivr's several hostnames come statically and githack, and GitHub raw, which is often DNS-poisoned in mainland China, comes last.
+- jsDelivr caps single files at 20 MB, and one day of Toronto is 28.8 MB, so every file also ships as a `.gz`. (This isn't to save bandwidth. It's so the CDN will serve the file at all.)
+- There's more than one CDN, too: after jsDelivr's several hostnames come statically and githack. GitHub raw has the lowest priority, because it's often DNS-poisoned in mainland China.
 
-### A data format you only add to
+### Data Format
 
-Old and new versions coexist for a long time: users don't always upgrade, but there's only one copy of the data on the CDN. The rule: `elements` only ever holds roads, in exactly the shape of the first version; every new layer goes into a new top-level field, and `v` marks the version.
+Users don't always upgrade, so old and new clients will coexist for a long time, while there's only one copy of the data on the CDN. To stay compatible, I set a rule: `elements` only ever holds roads, in the same format as the first version. Each new layer goes into a new top-level field, and `v` marks the version.
 
 ```json
 {
@@ -188,60 +161,43 @@ Old and new versions coexist for a long time: users don't always upgrade, but th
 }
 ```
 
-Old clients ignore fields they don't know, and new clients treat a missing layer as switched off. Had I put water into `elements`, old clients would have drawn every lakeshore as a road.
+This way, old clients ignore fields they don't recognize, and new clients treat a missing layer as switched off. If I had put water into `elements`, old clients would have drawn lakeshores as roads.
 
-One more rule: adding a layer bumps the version. CI skips cities it has already cached and refetches only when the version changes. Add a field without a bump, and the cached cities never get the new layer, so it takes days to show up.
+Note: always bump the version when adding a layer. CI skips cities it has already cached, and only refetches when the version changes. If you add a field without bumping the version, the cached cities never get the new layer, and it takes days to show up.
 
-### One codebase, two ways in
+### Fallback Data
 
-Data arrives by two routes: the CI precache, and a live fetch by the client when every CDN fails. At first these were two separate codebases: TypeScript in CI, and a small Rust client on the desktop with a "keep in sync" comment. Once water shipped, they were no longer in sync. Turning coastlines into seas needs the JS library `polygon-clipping`, which the Rust version didn't have, so whenever the CDN missed, the fallback data lacked an entire water layer.
+The data actually has two sources: the CI precache, and a live fetch from Overpass by the client when every CDN fails. At first these were two separate pieces of code. CI used TypeScript, and the client had a small Rust implementation with a "keep in sync" comment.
 
-The fix was to delete the Rust version and compile the TypeScript fetcher into an executable with `bun build --compile`, shipped in the installer as a Tauri sidecar that Rust launches as a subprocess when needed. Since then, the fallback data has matched the CDN exactly. The cost: the installer now carries a 60-plus MB binary with its own runtime, and it's also why there's no Linux AppImage (more on that later).
+Then water shipped, and they were no longer in sync. Turning coastlines into sea needs the JS library `polygon-clipping`, which the Rust version didn't implement, so whenever the CDN missed, the fallback data was missing a whole layer of water.
 
-### A `.git` that kept growing
+So I just deleted the Rust version and used `bun build --compile` to compile the TS fetch script into an executable, shipped in the installer as a Tauri sidecar. Rust starts it as a subprocess when needed. Now the fallback data is exactly the same as what's on the CDN.
 
-The `data` branch had another side effect: my local `.git` kept growing, and `git gc` couldn't shrink it.
+But this adds a 60-plus MB binary with its own runtime to the installer, and it's also why the Linux AppImage can't be built (more on that in the Linux section).
 
-Each orphan commit shares no history with the previous one, so every fetch adds a whole new data tree of about 130 MB. Deleting the branch doesn't help: the reflog of `refs/remotes/origin/data` records one entry per fetch, each pinning the whole tree from that moment, and `git gc` treats reflog entries as reachable until they expire after 30 days. At one point 42 fetches had piled up about 190 MB, and `git gc --prune=now` couldn't free a single byte of it.
+## Drawing
 
-The fix is a negative refspec so that `git fetch` skips the branch, plus immediate reflog expiry for it (both set up automatically by `pnpm install`):
+The canvas matches the screen's physical pixels, the crop matches the screen's aspect ratio, and coordinates map linearly onto the canvas, so nothing needs to be stretched. The hard part is what to draw, and how to make it look good.
 
-```bash
-git config --add remote.origin.fetch '^refs/heads/data'
-git config gc.'refs/remotes/origin/data'.reflogExpire now
-```
+Let me start with why the drawing happens on the client. I did consider rendering PNGs in CI so the client only downloads them. But aspect ratios, light and dark themes, custom colors, three line weights, plus all kinds of experimental toggles, add up to more combinations than you could ever enumerate. A single 3420×2224 PNG is also 2–5 MB, while the compressed map JSON is only a few MB. Native drawing in Rust might be faster, but it would mean writing a second renderer that the future website couldn't use. Canvas in the WebView is already fast enough: the 30,000-road map at the top took two seconds from data to wallpaper, and the code can be reused.
 
-## Drawing: Turning OSM Data into a Wallpaper
-
-The canvas matches the screen's physical pixels, the crop matches the screen's aspect ratio, and coordinates map linearly onto the canvas, so nothing is ever stretched. The hard part is what to draw, and how to make it look good.
-
-### Where to render
-
-There were three places the rendering could live:
-
-| | Client: Canvas in a hidden WebView (today) | Client: native Rust drawing | CI prerenders PNGs, client only downloads |
-|---|---|---|---|
-| Draws at each screen's resolution and aspect ratio | ✓ | ✓ | ✗, too many screen sizes; can only scale and crop |
-| Switches theme, colors and line weight offline | ✓ | ✓ | ✗, every combination needs its own render |
-| Daily download | Map JSON, a few MB gzipped | Same | One PNG per combination; a single 3420×2224 one is 2–5 MB |
-| Extra dependencies | None; the WebView is already there | A drawing library | None |
-| Code shareable with the website | ✓, the same TypeScript | ✗ | ✓ |
-
-CI prerendering was out first: aspect ratios, light and dark themes, custom colors, three line weights and the experimental toggles multiply into more combinations than you could ever enumerate. Of the remaining two, native Rust might be faster, but it means writing a second renderer that the website couldn't use. Canvas in the WebView is fast enough (the 30,000-road map from the opening took two seconds from data to wallpaper), and the code is reusable.
-
-Reuse requires a renderer that knows nothing about the platform. `src/core/` depends only on the standard Canvas 2D API, not on Tauri, React or Node, and its entry point is a single function:
+To be reused, the rendering code has to be platform-independent. `src/core/` depends only on the standard Canvas 2D API, not on Tauri, React or Node, and its entry point is a single function:
 
 ```ts
 export function drawScene(ctx: CanvasRenderingContext2D, req: DrawReq): SceneCounts
 ```
 
-The desktop app calls it inside the hidden WebView, and my local batch-render script calls it through node-canvas. A future website can use the folder as is: read the same day's data from the same CDN, and draw exactly the same picture in the browser. The heavy lifting, such as fetching data and assembling coastlines, lives in `src/core/osm/`. It runs only in CI and the sidecar, and never ships in the client or the website.
+The desktop app calls it inside the hidden WebView, and my local batch-render script calls it through node-canvas. A future website could use the folder directly too: read the same day's data from the same CDN, and draw exactly the same picture in the browser. The heavy jobs, like fetching data and stitching coastlines together, live in `src/core/osm/` and only run in CI and the sidecar:
 
-### Water: second time lucky
+![One src/core in three places: CI runs it directly with tsx, the desktop app uses it through the Bun sidecar and the hidden WebView, and a future website will too; osm/ fetches the data, render draws it](arch-core-en.svg)
 
-My first attempt was in late May: draw the boundaries between land and water, meaning coastlines, riverbanks and lakeshores. The lines tangled with the roads, a single river could sprout several lines, and in the end I set it aside.
+### Water
 
-Two weeks later I tried again, differently: I wrote down the requirements before touching any code. An excerpt, translated from Chinese:
+I built water twice.
+
+The first try was in late May. I drew the boundaries between land and water, that is, coastlines, riverbanks and lakeshores. These lines got mixed up with the roads until you couldn't tell them apart, and a single river could sprout several lines, so I had to set it aside.
+
+Back then, my request to Claude Code was a single sentence: "let's add the boundaries between water and land to the map". Two weeks later, on the second try, I wrote the requirements down before starting. An excerpt (translated from Chinese):
 
 > 1. Fill whole bodies of water only; no outlines.
 > 2. To avoid all sorts of bugs, I think we should copy openstreetmap's water coloring as closely as we can. Note: base colors only, no special textures (marshes and the like).
@@ -249,35 +205,45 @@ Two weeks later I tried again, differently: I wrote down the requirements before
 > 4. If you need temporary test data, save it under …/water_color_test/ … and put light and dark renders sized for my screen in the same folder, with a timestamp suffix … so I can compare before and after.
 > 5. Include test data for Macau, Xi'an, San Jose, Sydney, Kanayannur and Glasgow…
 
-The first round made the problems obvious: the island where Macau's Taipa sits was painted as sea, and San Jose's Coyote Creek wasn't painted as a river. Along with those two bugs, I added Amsterdam, Qujing, Ipoh, Panama City and Nauru's Yaren as test cities.
+The first round of results showed the problems right away: the island Macau's Taipa sits on was painted as sea, and San Jose's Coyote Creek wasn't painted as a river. Along with these two bugs, I added Amsterdam, Qujing, Ipoh, Panama City and Nauru's Yaren as test cities.
 
-The Taipa bug is a good illustration of how OSM represents the sea:
+The Taipa problem has to do with how OSM represents the sea. Let's look at how the sea is drawn from OSM data:
 
 - OSM has no "sea" polygon, only coastlines (`natural=coastline`), with a convention: **land on the left, water on the right**;
-- to draw the sea, you chain the coastlines that cross the frame, clip them to it, then walk the frame's edge clockwise, closing off the regions with water on the right;
-- islands are closed rings, cut out of the sea at the end.
+- to draw the sea, you chain the coastlines that cross the picture, clip them to it, then walk clockwise along the edge to close off the areas with water on the right;
+- islands are closed rings, cut out of the sea separately.
 
-Part of Taipa stuck out past the frame, so it was mistaken for mainland coastline crossing the frame, and the island's land ended up enclosed in the sea. The fix: first treat every coastline that closes into a ring as an island, whether or not it pokes outside the frame (stitching without regard to direction, which also tolerates rings drawn the wrong way round). Only the open chains left over count as mainland coast. Finally, `polygon-clipping` unions all the sea and subtracts all the islands. One more edge case: if no coastline crosses the frame at all, is it all land or all sea? If there isn't a single road either, it's sea.
+One corner of Taipa stuck out past the edge of the picture, so it was taken for mainland coastline crossing the picture, and the island's land got enclosed in the sea.
+
+The fix is to start by treating every coastline that can be joined end to end into a ring as an island, whether or not it sticks out of the picture (the joining ignores direction, which also tolerates rings drawn the wrong way round). Only the open chains left over count as mainland coast. Then `polygon-clipping` merges all the sea and subtracts all the islands.
+
+One more edge case: if there's no coastline in the picture at all, is it all land or all sea? The rule here is that if there isn't a single road either, it's sea.
 
 ![Wallpaper for October 1, 2026: Geneva](geneva.webp)
 
 *Geneva on October 1 (dark theme). Lake Geneva is at the top, with the Rhône flowing west out of it; the parallel diagonal lines at top left are the airport's runway. Map data © OpenStreetMap contributors.*
 
-### Airport runways: ask upstream first
+### Runways
 
-One day in early August the city was Ceuta, and its runway came out as a fat hollow ring. Plotting every cached city's runways side by side made it clear: OSM maps a runway either as a centerline or as a closed polygon outlining the whole runway. Ceuta's was the latter, and stroking it as a centerline produced the ring.
+One day in early August the city was Ceuta, and its runway was drawn as a thick hollow ring.
 
-So when does a closed way count as an area? The AI proposed two rules in turn, one of them "only if it's tagged `area=yes`". Instead of taking either, I asked: "Could you look into how osm-carto implements this, and match it as closely as possible?"
+I only understood why after drawing the runways of every cached city side by side: OSM maps runways in two ways, either as a centerline, or as a closed polygon outlining the whole runway. Ceuta's used the second way, but it was stroked as if it were a centerline, so it became a ring.
 
-Checking upstream showed both rules were wrong. openstreetmap-carto (openstreetmap.org's default style) settles this when the data is imported: osm2pgsql treats `aeroway` as a polygon tag, so **any closed aeroway is an area** unless it's tagged `area=no`. As for `area=yes`, only 9 of the 23 cities I sampled carried it.
+So when does a closed way count as an area? The AI gave me two rules, one after the other, and one of them was "only if it's tagged `area=yes`". I didn't take it. Instead I asked: "Could you look into how osm-carto implements this, and match it as closely as possible?"
 
-Since then, "check osm-carto first, and cite it in a comment" has been the rule for rendering decisions; the railway styles, and what to leave out of them, were settled the same way later.
+After checking upstream, it turned out both rules were wrong. openstreetmap-carto (the default style on openstreetmap.org) settles this when the data is imported into the database: osm2pgsql treats `aeroway` as a polygon tag, so any closed aeroway is an area unless it's tagged `area=no`. And of the 23 cities I sampled, only 9 had `area=yes`.
 
-### Line width and aspect ratio
+Since then, for every drawing rule, I check what osm-carto does and cite it in a code comment (this rule also went into the AI's long-term memory). The railway styles, and what to leave out of them, were decided the same way later.
 
-In September, while tuning line widths, I had the AI build a local test bench that re-renders 18 cities from real data in one go. When I asked for 5000×5000 squares, it warned me that roads would come out 54% thicker than on the real wallpaper.
+### Line Width
 
-The reason: line width scaled with the canvas's pixel height (`height / 1000`), while the frame is always 20 km wide and its height in kilometers depends on the aspect ratio. Cancel out the height, and **a road's width on the ground = weight × the frame's height in km**. So resolution doesn't change the look, but aspect ratio does:
+In September, while tuning line widths, I had the AI build a local test bench that re-renders 18 cities from real data in one batch. When I asked for 5000×5000 squares, the AI warned me that roads would come out 54% thicker than on the real wallpaper.
+
+I asked it to explain using my computer and a 4K screen as examples, and the problem became clear. Line width was scaled by the canvas's pixel height (`height / 1000`), while the picture is always 20 km wide, and how many kilometers it covers vertically depends on the aspect ratio. Cancel out the height and you get:
+
+**A road's width on the ground = line weight × the picture's height in km**
+
+So resolution doesn't change the look, but aspect ratio does (this is a bit confusing; the table below makes it clearer):
 
 | Aspect ratio | Frame height | Motorway width on the ground |
 |---|---|---|
@@ -286,9 +252,9 @@ The reason: line width scaled with the canvas's pixel height (`height / 1000`), 
 | 21:9 (3440×1440) | 8.37 km | 20.9 m |
 | 32:9 (5120×1440) | 5.63 km | 14.1 m |
 
-On an ultrawide monitor, roads were only two-thirds as wide as on a laptop, and the whole map looked thin and faint.
+As you can see, on an ultrawide monitor the roads are only two-thirds as wide as on a laptop, and the whole map looks thin and faint.
 
-My first instinct was to multiply by 1.2. The AI pointed out that this would just make everything thicker, with the dependence on aspect ratio still there. The right fix is to anchor line width to distance on the ground:
+My first reaction was to multiply by 1.2. The AI pointed out that this only makes everything thicker, and the dependence on aspect ratio would still be there. The right way is to tie line width to distance on the ground:
 
 ```ts
 const METERS_PER_WEIGHT = 12;
@@ -299,20 +265,18 @@ function strokeScale(bbox: Bbox, height: number): number {
 }
 ```
 
-Picking 12 had a nice side effect: the weight table now reads as real road widths, with a motorway at 2.5 × 12 = 30 m, a residential street at 8.4 m and a footway at 3.6 m. After the change, motorways measured about 30 m at every aspect ratio.
+Picking 12 has another benefit: the weight table now reads as real road widths, for example a motorway at 2.5 × 12 = 30 m, a residential street at 8.4 m and a footway at 3.6 m. After the change I measured at every aspect ratio, and motorways came out at about 30 m each time.
 
-## On the Desktop: Midnight, Sleep and Linux
+## The Scheduler
 
-### Changing the wallpaper at midnight: don't trust sleep
-
-The first scheduler was straightforward: work out how many seconds remain until the next midnight, sleep that long, then wake up and change the wallpaper.
+The first scheduler was simple: work out how many seconds remain until the next midnight, sleep that long, then wake up and change the wallpaper.
 
 ```rust
 let wait = secs_until_next_midnight();
 tokio::time::sleep(Duration::from_secs(wait)).await;
 ```
 
-In testing, I found the wallpaper on my own computer wasn't updating by itself, so I listed the scenarios that had to work and had the AI check each one:
+But in testing, I found the wallpaper on my own computer wasn't updating by itself. So I listed the scenarios that had to work, and had the AI check them one by one:
 
 1. The computer stays on past midnight;
 2. It's shut down before midnight and turned on the next day;
@@ -320,9 +284,9 @@ In testing, I found the wallpaper on my own computer wasn't updating by itself, 
 4. The screen is locked across midnight and unlocked afterwards;
 5. A user who follows the system's light or dark mode sees the system switch themes during the day.
 
-Scenario 3 was the problem. `tokio::time::sleep` runs on a monotonic clock, which barely advances while the machine sleeps: close the lid for the whole night, and the scheduler may think only a few minutes have passed, still waiting for that midnight.
+The problem was number 3. `tokio::time::sleep` runs on a monotonic clock, and the monotonic clock barely moves while the machine sleeps. Close the lid for a whole night, and to the scheduler only a few minutes may have passed. It's still waiting for that "midnight".
 
-The fix was to give up on "sleep until a given moment" entirely and **reconcile every 60 seconds** instead:
+So I stopped "sleeping until a certain moment" altogether, and switched to reconciling every 60 seconds:
 
 ```rust
 async fn reconcile(app: &AppHandle) {
@@ -340,84 +304,129 @@ async fn reconcile(app: &AppHandle) {
 }
 ```
 
-The desired state is a string, `daily:<local date>:<light|dark>`. Compare it with what's actually set, and redraw if they differ. In steady state this costs almost nothing, and crossing midnight, waking, unlocking, booting, changing time zones or switching themes are all caught within a minute. That's how the wallpaper in the opening log was in place seconds after midnight.
+The code is simple, so I won't explain it further. The idea is to describe the desired state with a string, `daily:<local date>:<light|dark>`, compare it with the state that's already set, and redraw if they differ.
 
-### Linux: nothing is a given
+This costs almost nothing most of the time, and crossing midnight, waking, unlocking, booting, changing time zones or switching themes are all caught within a minute. That's how the wallpaper in the opening log was in place right after midnight.
 
-Linux support (deb and rpm) arrived in early September. What macOS and Windows treat as platform guarantees is mostly optional on Linux:
+## Linux Support
 
-- **There's no single API for setting the wallpaper.** InkCity dispatches on `XDG_CURRENT_DESKTOP`: `gsettings` on GNOME, D-Bus calls into the scripting interface on KDE Plasma, `xfconf-query` on XFCE, and best effort everywhere else. The existing `wallpaper` crate wouldn't do. It only writes `picture-uri`, while GNOME in dark mode reads `picture-uri-dark`, so the wallpaper stays on yesterday's image forever; it relies on `qdbus`, which Plasma 6 renamed; and it starts a new `swaybg` process on every call without ever reaping the old one, which leaks one process a day.
-- **The tray may not exist.** InkCity has no Dock or taskbar icon; the tray is its only entry point. GNOME 45 and later ship without a tray, yet registering a tray icon still "succeeds", so after launching at login the process runs and the user has no way to reach it. InkCity now probes D-Bus for a tray host at startup and opens the settings window if there isn't one.
-- **Wayland has no "primary monitor".** `primary_monitor()` always comes back empty, so InkCity falls back to the monitor holding the current window, then to the first monitor.
-- **There are no in-app updates.** deb and rpm packages belong to the package manager, so InkCity doesn't overwrite them. An AppImage, which could update itself, can't be built: linuxdeploy rewrites the rpath of every ELF in `usr/bin`, after which `ldd` fails on the Bun-compiled sidecar; patching it back with patchelf shifts the offsets Bun uses to find its embedded code, and the binary segfaults.
+Linux support (deb and rpm) arrived in early September. A lot of things I never had to worry about on macOS and Windows, I have to handle myself on Linux. There were four main problems:
 
-## Shipping Releases: Drafts, Tags and Signatures
+1. There's no single API for setting the wallpaper;
+2. The tray may not exist;
+3. Wayland has no "primary monitor";
+4. There are no in-app updates.
 
-### Draft releases: keep update checks from 404ing
+Problem 1 can only be handled per desktop, based on `XDG_CURRENT_DESKTOP`: `gsettings` on GNOME, D-Bus calls into the scripting interface on KDE Plasma, `xfconf-query` on XFCE, and best effort everywhere else. The existing `wallpaper` crate can't be used. It only writes `picture-uri`, but GNOME in dark mode reads `picture-uri-dark`, so the wallpaper stays on yesterday's image; the `qdbus` it relies on was renamed in Plasma 6; and it starts a new `swaybg` process every time without ever cleaning it up, which leaks one process a day.
 
-Tauri's updater requests `releases/latest/download/latest.json`, downloads the new version, verifies its minisign signature and installs it. The catch: as soon as a release is published, `releases/latest` points at it, while the installers for three platforms and `latest.json` are still being built and uploaded, so every update check in that window gets a 404. v0.3.0 shipped exactly like that, and the window lasted 7 to 10 minutes.
+Problem 2 is a nasty one. InkCity has no Dock or taskbar icon, so the tray is its only entry point. But GNOME 45 and later ship without a tray, and registering a tray icon still "succeeds". The result is that after launching at login, the process is running, but the user can't find any way in. Now at startup InkCity probes D-Bus for a tray host, and if there isn't one, it just opens the settings window.
 
-So every release now starts as a draft. Only after all three platforms have built, signed and uploaded does a final job publish the draft and mark it as latest. If any platform fails, the draft just sits there, and users stay on the last complete version.
+Problem 3 is easy to solve: on Wayland, `primary_monitor()` always comes back empty, so fall back to the monitor the current window is on, and then to the first monitor.
 
-### release-please: drafts have no tag
+Problem 4 isn't solved yet. deb and rpm packages are left to the package manager, and InkCity doesn't overwrite them. An AppImage, which could update itself, can't be built: linuxdeploy rewrites the rpath of every ELF in `usr/bin`, after which `ldd` fails on the Bun-compiled sidecar; patching it back with patchelf shifts the offsets Bun uses to find its embedded code, and the binary segfaults.
 
-Later I handed releases over to release-please. Commits follow Conventional Commits, it opens a release PR automatically, merging that PR creates the release and the tag, and the tag triggers the build.
+## Releases
 
-Combined with draft releases, something odd happened: every time I merged a release PR, it immediately opened another one that re-collected **the entire repository history**, all the way back to `feat: v1`.
+### Update Checks Returning 404
 
-The cause: GitHub doesn't create a tag for a draft release until it's published. release-please relies on that tag both to trigger the build and to know which commits came after the last release. It also computes the next PR **in the same run**, right after creating the release, so the anchor was gone.
+Tauri's updater requests `releases/latest/download/latest.json`, then downloads the new version, verifies its minisign signature and installs it. The problem is that as soon as a release is published, `releases/latest` points at it, while the installers for three platforms and `latest.json` are still being built and uploaded. Every update check in that window gets a 404. v0.3.0 shipped exactly like that, and the 404s lasted 7 to 10 minutes.
 
-My first fix added a step after it that created the tag by hand. The logs showed the bogus PR pushed at 09:36:10 and the tag created at 09:36:12: two seconds too late. An external step simply can't get in between the steps of a single release-please run. The real fix was one line of config, `"force-tag-creation": true`, which makes release-please tag the draft immediately. Four bogus PRs appeared before that, and none since.
+The fix is to create a draft first. Once all three platforms have built, signed and uploaded successfully, a separate job publishes it and marks it as latest. If any platform fails, the draft just stays there, and users keep using the last complete version.
 
-### Five versions in one day
+### release-please Keeps Opening PRs
 
-On August 8 I shipped a new icon, and went from v0.10.0 to v0.10.4 that same day.
+Later I handed releases over to release-please: commits follow Conventional Commits, it opens a release PR automatically, merging it creates the release and the tag, and the tag triggers the build.
+
+Used together with draft releases, it had a strange problem: every time I merged a release PR, it immediately opened a new one that collected the entire repository history again, starting from `feat: v1`.
+
+This is because GitHub doesn't create a tag for a draft release until it's published. But release-please relies on that tag both to trigger the build and to work out "which commits came after the last release". In the same run, right after creating the release, it goes on to compute the next PR. The tag doesn't exist yet at that point, so it starts counting from the beginning.
+
+At first I added a step after it that created the tag by hand. But according to the logs, the extra PR was pushed at 09:36:10, and the tag was only created at 09:36:12, two seconds late. In other words, an external step simply can't get into a single release-please run.
+
+Later I found that one line of config, `"force-tag-creation": true`, is all it takes: it makes release-please tag the draft as soon as it's created. Four extra PRs showed up in total, and none since I added this config.
+
+### Five Versions in One Day
+
+On August 8 I switched to a new icon, and that day I went all the way from v0.10.0 to v0.10.4.
 
 On macOS 26, the icon has to be made as a layered `.icon` in Icon Composer and compiled into `Assets.car` by Xcode 26's `actool`; otherwise the old icon gets boxed into a gray rounded square. The trouble is that when this step fails, Tauri's bundler logs a single line and carries on. Signing and publishing all succeed, and only the icon is wrong.
 
-- **v0.10.0**: `squares` in `icon.json` was written as a list, but it only accepts the string `"shared"`.
-- **v0.10.1**: `actool` crashed when run by the bundler, yet the identical command ran fine in a terminal. Only `--verbose` revealed the real exception, buried in the debug log: an unfixed Tauri bug ([#15315](https://github.com/tauri-apps/tauri/issues/15315)).
-- **v0.10.2**: I precompiled `Assets.car` myself to bypass the bundler. The build passed, but the icon was a flat taupe square: `actool` had reversed the layer order and put the background on top, without a single error. This version was "Latest" for 55 minutes.
-- **v0.10.3**: The layer order was fixed, but the build failed on a check that hadn't changed: `assetutil | grep -q` exits on the first match, `assetutil` gets SIGPIPE, and `pipefail` marks the whole pipeline as failed. It's timing-dependent, so the previous version happened to pass.
-- **v0.10.4**: Storing the output in a variable before matching fixed it. Green at last.
+Here's how the day went:
 
-The lesson: **silent failures need explicit assertions.** The build now checks that `Assets.car` exists, that `CFBundleIconName` is set, and that the layers are in the right order. Draft releases stop failed builds from going out, but not builds that succeed with the wrong result, which is exactly how v0.10.2 slipped through.
+- v0.10.0: `squares` in `icon.json` was written as a list, but it only accepts the string `"shared"`.
+- v0.10.1: `actool` crashed when the bundler ran it, yet the same command worked fine when I ran it by hand in a terminal. Only with `--verbose` did the real exception show up in the debug log. It's a Tauri bug that hasn't been fixed yet ([#15315](https://github.com/tauri-apps/tauri/issues/15315)).
+- v0.10.2: I precompiled `Assets.car` myself to get around the bundler. The build passed, but the icon became a flat taupe square: `actool` had reversed the layer order and put the background layer on top, without any error. This version was "Latest" for 55 minutes.
+- v0.10.3: The layer order was fixed, but the build failed on a check that hadn't changed: `assetutil | grep -q` exits as soon as it finds a match, `assetutil` gets SIGPIPE, and `pipefail` counts the whole pipeline as failed. This depends on timing, and the previous version just happened to pass.
+- v0.10.4: Saved the output to a variable before matching. All green at last!
 
-### Making updates work in mainland China
+Draft releases can stop failed builds, but not builds that "succeed with the wrong result", which is how v0.10.2 slipped through. So after building, three extra things are now checked: that `Assets.car` exists, that `CFBundleIconName` is set, and that the layers are in the right order.
 
-Updates often failed for users in mainland China. It turned out the map data had long had a multi-CDN fallback, but the update path depended on github.com alone. The update check had no timeout, and the nearly 70 MB installer couldn't resume a download. On these connections the problem is usually not a dead link but a slow one: a few dozen KB/s, or a reset halfway through, and every failure started over from zero.
+## Updates in Mainland China
 
-Even sneakier was a preflight check. Before each background check, the app did a TCP handshake with `github.com:443` and skipped the check if it failed, to avoid the "just woke up, Wi-Fi not back yet" case. But on a network where github.com is unreachable, that handshake always fails: **automatic updates were silently switched off for an entire region**.
+Updates often failed for users in mainland China. When I looked into it, the map data had long had several CDNs as fallbacks, but updates depended on github.com alone. Specifically, there were these problems:
 
-The fix rests on signatures. The bundle must verify against the public key compiled into the app, and the updater only accepts higher versions, so a download source can at worst make the download fail; it can't slip in a forged build or roll users back. That makes it safe to use GitHub proxies run by individuals. (The map data isn't signed, so that side sticks to CDNs run by big companies.)
+1. The update check request had no timeout;
+2. The nearly 70 MB installer couldn't resume a download. Connections there can usually connect, they're just slow (a few dozen KB/s), or they get reset halfway, and every failure starts over from zero;
+3. Before each background check, the app does a TCP handshake with `github.com:443`, and skips the check if it fails. The intent was to avoid the "just woke up, Wi-Fi not connected yet" case, but on a network that can't reach github.com, the handshake always fails. That means automatic updates were quietly switched off for an entire region.
 
-I first had the AI test 17 public proxies. Only 5 worked, but all 5 supported HTTP Range requests, which made resuming possible. The final download strategy:
+Problem 3 was the hardest one to spot.
 
-- the origin, github.com, always goes first, then each proxy in turn;
-- the first pass is "impatient": below 50 KB/s after 20 seconds, move on to the next host; the second pass has no speed limit;
-- switching hosts resumes with `Range`, so no downloaded byte is wasted;
-- the proxy list lives in its own file, compiled in as the default and refreshed from the main branch at runtime, because **a broken update path can't deliver its own fix**;
-- the preflight now probes the origin and all the proxies in parallel, and goes ahead if any one of them answers.
+So, can we download from somewhere else? The precondition here is signing: the bundle must verify against the public key compiled into the app, and the updater only accepts higher versions. So a download source can at most make the download fail. It can't slip in a forged bundle or roll users back to an older version. With that in place, GitHub proxies run by individuals are safe to use. (The map data isn't signed, so that side only uses CDNs run by big companies.)
 
-## Pair Programming with AI
+Before deciding on anything, I had the AI test 17 public proxies. Only 5 worked, but all of them supported HTTP Range, so resuming downloads was possible. The download strategy now is:
 
-This project was written with Claude Code as a pair programmer from the very first line. I set requirements, made decisions, accepted the work and wrote the commits; it read code, looked things up, and wrote code and tests. A few takeaways:
+1. The origin, github.com, always comes first, then each proxy in turn;
+2. The first pass is a bit "impatient": if the speed is still below 50 KB/s after 20 seconds, move on to the next one; the second pass has no speed limit;
+3. When switching proxies, resume with `Range`, so nothing already downloaded is wasted;
+4. The proxy list lives in its own file, compiled into the app as the default and refreshed from the main branch at runtime. (If the update path itself is broken, it can't be fixed by shipping a new version.)
+5. The preflight now probes the origin and all the proxies in parallel, and continues if any one of them is reachable.
 
-- **Write requirements like tickets.** The second time around with water, I spelled out which approach to follow, what not to do, the compatibility requirements, where test data goes and which cities to test. That was far more effective than the first attempt's single line, "let's add the boundaries between water and land to the map". One night before bed, I handed it the GitHub issues, with the branch and commit formats agreed, the issues ordered from clearest to vaguest, and anything uncertain to be left as a doc for discussion. When I woke up, six issues were done and committed.
-- **Verify before building.** With the update mirrors, I had it test the proxies first; finding that Range worked is what settled the design.
-- **Make it check upstream instead of relying on memory.** After the runway episode, "read the osm-carto source first" went into its long-term memory.
-- **Make it explain with concrete numbers.** The line-width bug surfaced when I asked it to explain a formula "using my computer and a 4K screen as examples".
-- **Do the acceptance testing yourself.** While testing water, I set the system clock to 23:58. Two minutes later, the new day's wallpaper was nothing but background color, without a single road.
-- **Turn preferences into rules.** The project's memory has collected a dozen or so: consider Windows in every change, transient UI must not shift the layout, and commits are mine to write.
+## About AI
 
-AI is great at breadth: reading a dependency's source to confirm its semantics, testing 17 proxies in minutes, remembering that `picture-uri-dark` only arrived in GNOME 42. But deciding which cities are interesting, judging whether a wallpaper looks good, and the final acceptance check are still on me.
+I wrote this project with Claude Code as a pair programmer from the very first line. Roughly, I set the requirements, made decisions, checked the work and wrote the commits; it read code, looked things up, and wrote code and tests.
+
+How clearly the requirements are written makes a big difference. The water section above is an example: the first time there was a single sentence, and the second time I wrote the requirements out one by one. Another time, before going to bed, I handed it a few GitHub issues. We agreed on the branch and commit formats, the issues were ordered by how clear their requirements were, and anything it wasn't sure about was to be written up in a doc for discussion. When I got up the next day, all 6 issues were done and committed.
+
+Over time, some of my preferences turned into rules. The project memory has collected a dozen or so by now, such as considering Windows in every change, not letting temporary UI shift the layout, and leaving the commits to me.
+
+As I see it, the AI is better at breadth: reading a dependency's source to confirm what something means, testing 17 proxies in a few minutes, remembering that `picture-uri-dark` only arrived in GNOME 42. But which cities are interesting, and whether a wallpaper looks good, are still for me to judge.
+
+Checking the work is on me, too. While testing water, I set the system clock to 23:58. Two minutes later, the new day's wallpaper was nothing but background color, without a single road.
+
+## Appendix: A `.git` That Keeps Growing
+
+This problem has nothing to do with users. It only affects my own dev environment: the local `.git` kept growing, and `git gc` couldn't shrink it.
+
+The reason is that the `data` branch is a fresh orphan commit every time, with no history shared with the previous one, so every fetch adds a whole new data tree of about 130 MB locally. Deleting the branch doesn't help either. The reflog of `refs/remotes/origin/data` records an entry on every fetch, each one pointing at the whole tree from that time, and `git gc` treats reflog entries as reachable until they expire after 30 days. At one point 42 fetches had piled up about 190 MB, and `git gc --prune=now` couldn't free a single byte.
+
+The fix is a negative refspec so that `git fetch` skips this branch, plus immediate expiry for its reflog:
+
+```bash
+git config --add remote.origin.fetch '^refs/heads/data'
+git config gc.'refs/remotes/origin/data'.reflogExpire now
+```
+
+(These two lines are now set up automatically by `pnpm install`.)
+
+Tip: if your repository also has a branch maintained with orphan commits and force-pushes, keep an eye on the size of your local `.git`.
 
 ## Wrapping Up
 
-The schedule for October 8 has Ngerulmud, the capital of Palau: a capital made up of government buildings, with no residents at all. That day's data is just 0.2 MB, so it will probably be a very empty wallpaper.
+Those are the main problems I ran into while building InkCity.
 
-What I might do next: split the macOS update bundle by architecture; move the sidecar out of `usr/bin`, so a self-updating AppImage becomes possible; build a website, and a daily guess-the-city game.
+When I wrote this post, the schedule for October 8 had Ngerulmud, the capital of Palau. It's a capital made up only of government buildings, with zero permanent residents. That day's data is only 0.2 MB, so it will probably be a very empty wallpaper.
 
-For a small app you can describe in one sentence, the real work hides in a few words: every day, automatically, on three platforms.
+Things I might do next: split the macOS update bundle by architecture; move the sidecar out of `usr/bin` so a self-updating AppImage can be built; and build a website, plus a daily guess-the-city game.
 
-If you'd like your desktop to show a new city every day, you can download InkCity from [GitHub Releases](https://github.com/RalfZhang/ink-city/releases/latest); questions and ideas are welcome as [issues](https://github.com/RalfZhang/ink-city/issues). Thanks to Jie Xu for the icon and the map's visual design. Map data © OpenStreetMap contributors (ODbL); city list from GeoNames (CC BY 4.0).
+If you'd like your desktop to show a new city every day, you can download InkCity from [GitHub Releases](https://github.com/RalfZhang/ink-city/releases/latest). Questions and ideas are welcome as [issues](https://github.com/RalfZhang/ink-city/issues), and Stars are welcome too.
+
+## Thanks & References
+
+Thanks to Jie Xu for designing the icon and the visual style of the maps.
+
+Map data © OpenStreetMap contributors (ODbL); city list from GeoNames (CC BY 4.0).
+
+- https://github.com/anvaka/city-roads
+- https://github.com/gravitystorm/openstreetmap-carto
+- https://github.com/googleapis/release-please
+- https://github.com/tauri-apps/tauri/issues/15315
